@@ -39,6 +39,120 @@ public class CustomThunkApiTests
 	}
 
 	[TestMethod]
+	public async Task CustomThunkApi_DisposedAfterAsyncWorkBeforeReturningResult()
+	{
+		var api = new TaskCompletionSource<AppThunkApi>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var result = _store.Using<AppThunkApi>().Dispatch(async current =>
+		{
+			api.SetResult(current);
+			await finish.Task;
+			current.Dispatch(new UpdateFirstNameAction("finished"));
+			return 42;
+		});
+
+		var captured = await api.Task;
+		Assert.AreEqual(0, captured.DisposeCount);
+
+		var completion = result.ToTask();
+		finish.SetResult();
+
+		Assert.AreEqual(42, await completion);
+		Assert.AreEqual("finished", _store.State.GetFeatureState<PersonState>().FirstName);
+		Assert.AreEqual(1, captured.DisposeCount);
+		captured.Dispose();
+		Assert.AreEqual(1, captured.DisposeCount);
+	}
+
+	[TestMethod]
+	public async Task CustomThunkApi_DisposedOnFailure()
+	{
+		var api = new TaskCompletionSource<AppThunkApi>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var completion = _store.Using<AppThunkApi>().Dispatch(current =>
+		{
+			api.SetResult(current);
+			return Task.FromException(new InvalidOperationException("work failed"));
+		}).ToTask();
+
+		var error = await Assert.ThrowsAsync<InvalidOperationException>(() => completion);
+		Assert.AreEqual("work failed", error.Message);
+		Assert.AreEqual(1, (await api.Task).DisposeCount);
+	}
+
+	[TestMethod]
+	public async Task CustomThunkApi_ThrowingDisposePreservesWorkFailure()
+	{
+		var workError = new InvalidOperationException("work failed");
+		var disposalError = new InvalidOperationException("disposal failed");
+		_store.RegisterThunkApiFactory(ctx => new AppThunkApi(ctx, _users) { DisposalError = disposalError });
+
+		var completion = _store.Using<AppThunkApi>().Dispatch(_ => Task.FromException(workError)).ToTask();
+
+		Assert.AreSame(workError, await Assert.ThrowsAsync<InvalidOperationException>(() => completion));
+	}
+
+	[TestMethod]
+	public async Task CustomThunkApi_DisposedOnCancellation()
+	{
+		var api = new TaskCompletionSource<AppThunkApi>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var result = _store.Using<AppThunkApi>().DispatchLatest("group", current =>
+		{
+			api.SetResult(current);
+			return Task.Delay(Timeout.Infinite, current.CancellationToken);
+		});
+
+		var captured = await api.Task;
+		var completion = result.ToTask();
+		result.Cancel();
+
+		await Assert.ThrowsAsync<OperationCanceledException>(() => completion);
+		Assert.AreEqual(1, captured.DisposeCount);
+	}
+
+	[TestMethod]
+	[DataRow("app")]
+	[DataRow("caller")]
+	[DataRow("result")]
+	public async Task CustomThunkApi_LinksAdditionalCancellationToRun(string cancellationOrigin)
+	{
+		using var app = new CancellationTokenSource();
+		using var caller = new CancellationTokenSource();
+		_store.RegisterThunkApiFactory(ctx => new AppThunkApi(ctx, _users, app.Token));
+
+		var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var result = _store.Using<AppThunkApi>().Dispatch(async api =>
+		{
+			started.SetResult();
+			await Task.Delay(Timeout.Infinite, api.CancellationToken);
+		}, cancellationToken: caller.Token);
+		var completion = result.ToTask();
+		await started.Task;
+
+		switch (cancellationOrigin)
+		{
+			case "app": app.Cancel(); break;
+			case "caller": caller.Cancel(); break;
+			case "result": result.Cancel(); break;
+		}
+
+		await Assert.ThrowsAsync<OperationCanceledException>(() => completion.WaitAsync(TimeSpan.FromSeconds(5)));
+	}
+
+	[TestMethod]
+	public async Task CustomThunkApi_DisposesLinkedCancellationWhenRunFinishes()
+	{
+		using var app = new CancellationTokenSource();
+		_store.RegisterThunkApiFactory(ctx => new AppThunkApi(ctx, _users, app.Token));
+
+		var token = await _store.Using<AppThunkApi>()
+			.Dispatch(api => Task.FromResult(api.CancellationToken)).ToTask();
+
+		app.Cancel();
+
+		Assert.IsFalse(token.IsCancellationRequested);
+	}
+
+	[TestMethod]
 	public async Task CustomThunkApi_CanUseInjectedDependency()
 	{
 		await _store.Using<AppThunkApi>().Dispatch(async api =>
@@ -106,7 +220,8 @@ public class CustomThunkApiTests
 	[TestMethod]
 	public async Task CustomThunkApi_MissingFactory_ThrowsHelpfulError()
 	{
-		var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => _store.Using<SimpleThunkApi>().Dispatch(_ => Task.CompletedTask).ToTask());
+		var completion = _store.Using<SimpleThunkApi>().Dispatch(_ => Task.CompletedTask).ToTask();
+		var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => completion.WaitAsync(TimeSpan.FromSeconds(5)));
 		StringAssert.Contains(ex.Message, nameof(SimpleThunkApi));
 	}
 
@@ -184,7 +299,22 @@ public class CustomThunkApiTests
 			Users = users;
 		}
 
+		public AppThunkApi(ThunkApiContext context, FakeUserService users, CancellationToken appToken)
+			: base(context, appToken)
+		{
+			Users = users;
+		}
+
 		public FakeUserService Users { get; }
+		public int DisposeCount { get; private set; }
+		public Exception DisposalError { get; init; }
+
+		protected override void Dispose(bool disposing)
+		{
+			if (disposing) DisposeCount++;
+			if (disposing && DisposalError != null) throw DisposalError;
+			base.Dispose(disposing);
+		}
 	}
 
 	private sealed class SimpleThunkApi : ThunkApi

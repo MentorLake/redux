@@ -8,12 +8,26 @@ namespace MentorLake.Redux.Thunks;
 /// factory registered with <c>store.RegisterThunkApiFactory</c>) — the recommended pattern
 /// for keeping services out of components.
 /// </summary>
-public partial class ThunkApi(Subject<object> actionDispatcher, ReduxStore store, CancellationToken cancellationToken = default)
+public partial class ThunkApi(Subject<object> actionDispatcher, ReduxStore store, CancellationToken cancellationToken = default) : IDisposable
 {
+	private readonly CancellationTokenSource _linkedCancellation;
+	private int _disposed;
+
 	/// <summary>Creates the API from its run context. Custom API subtypes take this in their constructor.</summary>
 	public ThunkApi(ThunkApiContext context)
 		: this(context.ActionDispatcher, context.Store, context.CancellationToken)
 	{
+	}
+
+	protected ThunkApi(ThunkApiContext context, CancellationToken additionalCancellationToken)
+		: this(context)
+	{
+		if (additionalCancellationToken.CanBeCanceled)
+		{
+			_linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+				context.CancellationToken, additionalCancellationToken);
+			CancellationToken = _linkedCancellation.Token;
+		}
 	}
 
 	/// <summary>
@@ -26,7 +40,7 @@ public partial class ThunkApi(Subject<object> actionDispatcher, ReduxStore store
 	/// Cancellation for this run: honors the caller's token and group cancellation from
 	/// <c>DispatchThunkLatest</c>. Pass it to async work.
 	/// </summary>
-	public CancellationToken CancellationToken => cancellationToken;
+	public CancellationToken CancellationToken { get; } = cancellationToken;
 
 	/// <summary>
 	/// Dispatches an action through the store pipeline.
@@ -44,5 +58,24 @@ public partial class ThunkApi(Subject<object> actionDispatcher, ReduxStore store
 	public ThunkDispatcher<TApi> Using<TApi>() where TApi : ThunkApi
 	{
 		return store.Using<TApi>();
+	}
+
+	public void Dispose()
+	{
+		if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+		try
+		{
+			Dispose(true);
+		}
+		finally
+		{
+			_linkedCancellation?.Dispose();
+			GC.SuppressFinalize(this);
+		}
+	}
+
+	protected virtual void Dispose(bool disposing)
+	{
 	}
 }

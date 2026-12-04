@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Reactive;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using MentorLake.Redux.Thunks;
@@ -61,35 +64,62 @@ public sealed partial class ReduxStore
 	private IObservable<object> StartThunk<TApi>(ICallableThunkAction<TApi> thunk, CancellationToken token, ThunkGroup group = null, CancellationTokenSource cancellation = null) where TApi : ThunkApi
 	{
 		var actions = new ReplaySubject<object>();
-		var localActionDispatcher = new Subject<object>();
-		var api = CreateThunkApi<TApi>(localActionDispatcher, token);
-
-		localActionDispatcher
-			.Do(a => Dispatch(a))
-			.TakeUntil(a => a is ThunkFulfilled or ThunkRejected or ThunkCancelled)
-			.Subscribe(actions);
-
-		_ = RunThunk(thunk, api, group, cancellation);
+		_ = RunThunk(thunk, group, actions, token, cancellation);
 		return actions;
 	}
 
-	private async Task RunThunk<TApi>(ICallableThunkAction<TApi> thunk, TApi api, ThunkGroup group, CancellationTokenSource cancellation) where TApi : ThunkApi
+	private static bool IsTerminal(object action) => action is ThunkFulfilled or ThunkRejected or ThunkCancelled;
+
+	private async Task RunThunk<TApi>(ICallableThunkAction<TApi> thunk, ThunkGroup group, ReplaySubject<object> actions, CancellationToken token, CancellationTokenSource cancellation) where TApi : ThunkApi
 	{
+		var outcome = new TaskCompletionSource<Notification<object>>();
+
 		try
 		{
-			await thunk.ExecuteAsync(api);
+			using var releaseCancellation = Disposable.Create(() =>
+			{
+				if (group != null) group.End(cancellation);
+				else cancellation?.Dispose();
+			});
+			using var localActionDispatcher = new Subject<object>();
+			using var api = CreateThunkApi<TApi>(localActionDispatcher, token);
+			using var subscription = localActionDispatcher
+				.Do(a => Dispatch(a))
+				.TakeUntil(IsTerminal)
+				.Subscribe(a =>
+				{
+					if (IsTerminal(a)) outcome.TrySetResult(Notification.CreateOnNext(a));
+					else actions.OnNext(a);
+				}, error => RecordThunkError(outcome, error));
+
+			try
+			{
+				await thunk.ExecuteAsync(api);
+			}
+			catch (Exception error)
+			{
+				RecordThunkError(outcome, error);
+			}
 		}
-		finally
+		catch (Exception error)
 		{
-			if (group != null)
-			{
-				group.End(cancellation);
-			}
-			else
-			{
-				cancellation?.Dispose();
-			}
+			RecordThunkError(outcome, error);
 		}
+
+		if (outcome.Task.IsCompleted)
+		{
+			var notification = await outcome.Task;
+			notification.Accept(actions);
+			if (notification.Kind == NotificationKind.OnError) return;
+		}
+
+		actions.OnCompleted();
+	}
+
+	private static void RecordThunkError(TaskCompletionSource<Notification<object>> outcome, Exception error)
+	{
+		if (!outcome.TrySetResult(Notification.CreateOnError<object>(error)))
+			Trace.TraceError("Thunk failed after its outcome was recorded: {0}", error);
 	}
 
 	private TApi CreateThunkApi<TApi>(Subject<object> actionDispatcher, CancellationToken cancellationToken) where TApi : ThunkApi

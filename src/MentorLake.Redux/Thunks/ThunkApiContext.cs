@@ -7,7 +7,7 @@ namespace MentorLake.Redux.Thunks;
 /// subtypes accept this in their constructor and are created by factories registered with
 /// <c>store.RegisterThunkApiFactory</c>.
 /// </summary>
-public sealed class ThunkApiContext
+public sealed record ThunkApiContext
 {
 	internal ThunkApiContext(Subject<object> actionDispatcher, ReduxStore store, CancellationToken cancellationToken = default)
 	{
